@@ -235,3 +235,151 @@ describe('[Unit] openrouter.provider — analyzeBatch', () => {
     await expectError(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS), 'invalid_ai_response_schema');
   });
 });
+
+/** HTTP 200 em que o provedor caiu depois de começar a responder: erro na escolha e texto pela metade. */
+function midGenerationResponse(extra: { code?: unknown; provider?: unknown; errorProvider?: unknown } = {}) {
+  return {
+    ...okResponse(''),
+    json: async () => ({
+      ...(extra.provider === undefined ? {} : { provider: extra.provider }),
+      choices: [{
+        finish_reason: 'error',
+        message: { content: '{"feedbacks":[{"feedback_id":"fb-1"' },
+        error: {
+          code: extra.code ?? 502,
+          message: 'segredo do provedor',
+          ...(extra.errorProvider === undefined ? {} : { metadata: { provider_name: extra.errorProvider } }),
+        },
+      }],
+    }),
+  };
+}
+
+describe('[Unit] openrouter.provider — queda do provedor durante a geração', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Avança as esperas do backoff sem deixar a rejeição sem tratamento. */
+  async function settle<T>(promise: Promise<T>) {
+    const outcome = promise.then(value => ({ value }), (error: unknown) => ({ error }));
+    await vi.runAllTimersAsync();
+    return outcome;
+  }
+
+  it('repete a chamada e conclui quando a seguinte vem inteira', async () => {
+    fetchMock
+      .mockResolvedValueOnce(midGenerationResponse())
+      .mockResolvedValueOnce(okResponse(VALID_JSON));
+
+    const outcome = await settle(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS));
+
+    expect(outcome).toMatchObject({ value: { global_insights: { summary: 'ok' } } });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('queda persistente esgota as 4 tentativas e registra o diagnóstico da última', async () => {
+    fetchMock.mockResolvedValue(midGenerationResponse({ provider: 'Google AI Studio' }));
+
+    const outcome = await settle(createOpenRouterClient({ apiKey: 'sk-or-x', model: 'vendor/model' }).analyzeBatch(PARAMS));
+
+    expect(outcome).toMatchObject({ error: { code: 'ia_provider_unavailable' } });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(console.error).toHaveBeenCalledWith('[ia-analyze] OpenRouter failure', expect.objectContaining({
+      code: 'ia_provider_unavailable', httpStatus: 200, providerStatus: 502,
+      finishReason: 'error', contentLength: 35, provider: 'Google AI Studio',
+    }));
+  });
+
+  it('o aviso de nova tentativa diz quem atendeu e que foi durante a geração', async () => {
+    fetchMock
+      .mockResolvedValueOnce(midGenerationResponse({ errorProvider: 'Google' }))
+      .mockResolvedValueOnce(okResponse(VALID_JSON));
+
+    await settle(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS));
+
+    const warning = String(vi.mocked(console.warn).mock.calls[0][0]);
+    expect(warning).toContain('tentativa 1/4 falhou');
+    expect(warning).toContain('status=502');
+    expect(warning).toContain('provider=Google durante a geração');
+    expect(warning).not.toContain('segredo do provedor');
+  });
+
+  it('erro HTTP não leva a marca de geração no aviso', async () => {
+    fetchMock.mockResolvedValueOnce(errResponse(503)).mockResolvedValueOnce(okResponse(VALID_JSON));
+
+    await settle(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS));
+
+    const warning = String(vi.mocked(console.warn).mock.calls[0][0]);
+    expect(warning).toContain('status=503');
+    expect(warning).not.toContain('durante a geração');
+    expect(warning).not.toContain('provider=');
+  });
+
+  it('erro não transitório durante a geração NÃO retenta', async () => {
+    fetchMock.mockResolvedValue(midGenerationResponse({ code: 403 }));
+
+    const outcome = await settle(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS));
+
+    expect(outcome).toMatchObject({ error: { code: 'ia_provider_error' } });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('a geração de perguntas continua sem nova tentativa', async () => {
+    fetchMock.mockResolvedValue(midGenerationResponse());
+
+    const outcome = await settle(createOpenRouterClient({ apiKey: 'sk-or-x' }).generateCompanyQuestions(PARAMS.enterpriseContext));
+
+    expect(outcome).toMatchObject({ error: { code: 'ia_provider_unavailable' } });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('[Unit] openrouter.provider — provedor que atendeu, nos logs', () => {
+  it('registra o provedor também quando a falha é do conteúdo', async () => {
+    fetchMock.mockResolvedValue({
+      ...okResponse(''),
+      json: async () => ({ provider: 'Google AI Studio', choices: [{ message: { content: 'sem json' }, finish_reason: 'stop' }] }),
+    });
+
+    await expectError(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS), 'invalid_ai_response');
+
+    expect(console.error).toHaveBeenCalledWith('[ia-analyze] OpenRouter failure', expect.objectContaining({ provider: 'Google AI Studio' }));
+  });
+
+  it('lê o provedor do metadata de um erro HTTP', async () => {
+    fetchMock.mockResolvedValue({ ...errResponse(401), json: async () => ({ error: { code: 401, metadata: { provider_name: 'Google' } } }) });
+
+    await expectError(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS), 'ia_provider_auth_error');
+
+    expect(console.error).toHaveBeenCalledWith('[ia-analyze] OpenRouter failure', expect.objectContaining({ provider: 'Google' }));
+  });
+
+  it('sem o campo na resposta, o provedor fica indefinido', async () => {
+    fetchMock.mockResolvedValue(errResponse(401));
+
+    await expectError(createOpenRouterClient({ apiKey: 'sk-or-x' }).analyzeBatch(PARAMS), 'ia_provider_auth_error');
+
+    expect(console.error).toHaveBeenCalledWith('[ia-analyze] OpenRouter failure', expect.objectContaining({ provider: undefined }));
+  });
+
+  it.each([
+    ['a chave', 'sk-or-test-secret'],
+    ['um texto com a chave', 'Google sk-or-test-secret'],
+    ['caracteres fora do formato', 'Ótimo atendimento, "voltarei"!'],
+    ['um texto longo', 'a'.repeat(61)],
+  ])('nome do provedor com %s vira "unknown"', async (_caso, name) => {
+    fetchMock.mockResolvedValue({ ...errResponse(401), json: async () => ({ provider: name, error: { code: 401 } }) });
+
+    await expectError(createOpenRouterClient({ apiKey: 'sk-or-test-secret' }).analyzeBatch(PARAMS), 'ia_provider_auth_error');
+
+    const logs = JSON.stringify(vi.mocked(console.error).mock.calls);
+    expect(logs).toContain('"provider":"unknown"');
+    expect(logs).not.toContain('sk-or-test-secret');
+    expect(logs).not.toContain('voltarei');
+  });
+});

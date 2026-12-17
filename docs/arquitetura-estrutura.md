@@ -1,3 +1,10 @@
+---
+type: arquitetura
+title: IA Analyze — Arquitetura e Estrutura
+description: As camadas do serviço, o fluxo de uma análise, o saneamento, os provedores de IA, a resiliência e a árvore de src/.
+tags: [ia-analyze, arquitetura, provedores, resiliencia, estrutura]
+---
+
 # IA Analyze — Arquitetura e Estrutura
 
 Este documento detalha a arquitetura do serviço Serverless de IA (`ia-analyze`). Diferente do API Gateway, este serviço não possui conexão com o banco de dados. Sua única responsabilidade é processar textos de forma isolada, recebendo dados brutos e retornando análises estruturadas.
@@ -123,6 +130,7 @@ Como os lotes passaram a ser fatiados por tamanho no gateway, o número de chama
 O retry/erro é **compartilhado** pelos dois adaptadores (Gemini e OpenRouter) num único módulo; o que é específico de cada provedor — o que conta como transitório e o delay sugerido — entra por parâmetro em `runWithRetry`.
 
 - **Retry/backoff exponencial com jitter:** até `MAX_ATTEMPTS = 4` tentativas para falhas transitórias (status `429`, `500`, `502`, `503`, `504`). O atraso é exponencial com jitter (limitado a 20s) e **honra o delay sugerido** pelo provedor quando presente — o `retryDelay` do Gemini ou o header `Retry-After` do OpenRouter. Cada provedor decide o que **não** retentar: no Gemini, a **cota diária** esgotada falha rápido (retentar só queima mais cota); no OpenRouter, `401` (chave inválida) e `402` (sem créditos) não são retentados.
+- **Queda durante a geração (OpenRouter):** quando o provedor cai depois de começar a responder, o HTTP é `200` e o erro vem na escolha, com o texto pela metade. Esse erro entra nas mesmas tentativas do erro HTTP, pelo status que ele traz. Detalhes em [validação das respostas de IA](validacao-respostas-ia.md).
 - **Teto de saída:** `maxOutputTokens` / `max_tokens = 16384` por chamada — folgado, abaixo do máximo do modelo, servindo de trava já que os lotes vêm fatiados por tamanho. Exceção: no Gemini, a geração de perguntas usa `1024`.
 - **Geração de perguntas:** não tem retry e tem timeout de 60 s nos dois adaptadores.
 - **Saída truncada:** quando a saída é cortada por limite de tokens (Gemini `finishReason = MAX_TOKENS`; OpenRouter `finish_reason = 'length'`), o JSON está incompleto; o provider **não tenta parsear** e lança `truncated_ai_response` nos dois provedores.

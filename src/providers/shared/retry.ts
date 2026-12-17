@@ -73,6 +73,11 @@ export type RetryOptions = {
   isRetryable: (error: unknown) => boolean;
   /** Delay sugerido pelo provedor (ex.: header Retry-After); null = usar backoff. */
   suggestedDelayMs?: (error: unknown) => number | null;
+  /**
+   * Trecho a mais no aviso de nova tentativa (ex.: quem atendeu a chamada). Só
+   * rótulos já saneados: nunca a mensagem do provedor.
+   */
+  detail?: (error: unknown) => string | null;
 };
 
 /**
@@ -91,8 +96,9 @@ export async function runWithRetry<T>(fn: () => Promise<T>, opts: RetryOptions):
           opts.suggestedDelayMs?.(error) ?? backoffDelayMs(attempt),
           MAX_BACKOFF_MS,
         );
+        const summary = [describeError(error), opts.detail?.(error)].filter(Boolean).join(' ');
         console.warn(
-          `[ia-analyze] ${opts.label} tentativa ${attempt}/${MAX_ATTEMPTS} falhou (${describeError(error)}); novo retry em ${delay}ms`,
+          `[ia-analyze] ${opts.label} tentativa ${attempt}/${MAX_ATTEMPTS} falhou (${summary}); novo retry em ${delay}ms`,
         );
         await sleep(delay);
         continue;
