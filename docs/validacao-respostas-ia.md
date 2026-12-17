@@ -1,3 +1,10 @@
+---
+type: referencia
+title: Validação e diagnóstico das respostas de IA
+description: Como as respostas do LLM são validadas na análise, na síntese, no diagnóstico e nas perguntas sugeridas, e o que os logs e os códigos de erro registram.
+tags: [ia-analyze, referencia, validacao, openrouter, logs, erros]
+---
+
 # Validação e diagnóstico das respostas de IA
 
 O OpenRouter é chamado com `response_format: { type: "json_object" }` e
@@ -11,6 +18,12 @@ falha com diagnóstico; não há fallback silencioso para um modelo pago. A exce
 O HTTP 200 não basta: erros no corpo, falta de `choices`, conteúdo vazio, recusa,
 saída truncada, JSON inválido e estrutura inválida são tratados separadamente.
 O formato JSON não substitui a validação local do conteúdo.
+
+O provedor pode cair depois de começar a responder: o HTTP é 200, a escolha traz
+um `error` e o texto vem pela metade (`finish_reason=error`). Esse erro entra nas
+mesmas novas tentativas do erro HTTP, até 4 ao todo, quando o status dele é
+transitório. O `finish_reason=error` sem o objeto `error` não é repetido e sai
+como `ia_provider_error`. Nas perguntas sugeridas não há nova tentativa.
 
 No Gemini, a checagem antes da validação local é menor: a saída truncada
 (`finishReason=MAX_TOKENS`) sai como `truncated_ai_response`, como no OpenRouter,
@@ -114,11 +127,17 @@ empresa. É uma chamada sem retry, com timeout de 60 s.
 ## Logs e códigos
 
 Os logs do adaptador OpenRouter contêm somente código, modelo, tarefa, quantidade
-de itens, status HTTP/status do provedor, motivo de término e tamanho do conteúdo.
+de itens, status HTTP/status do provedor, motivo de término, tamanho do conteúdo
+e o nome do provedor que atendeu a chamada (`provider`, como `Google AI Studio`).
+Os valores são os da última tentativa. O nome vem do campo `provider` da resposta
+ou do `metadata.provider_name` de um erro; fora do formato esperado ou parecido
+com a chave, sai como `unknown`, e sem o campo fica indefinido.
 Não incluem chave, headers, prompt, feedbacks, raciocínio, resposta bruta ou
 mensagens/metadados arbitrários devolvidos pelo provedor. O adaptador Gemini e
 os avisos de nova tentativa dos dois provedores registram só o status HTTP, o nome
-e o código do erro (`describeError`), sem a mensagem do SDK.
+e o código do erro (`describeError`), sem a mensagem do SDK. No OpenRouter, o
+aviso leva também o provedor que atendeu e a marca `durante a geração`, quando o
+erro veio num HTTP 200.
 
 Todos os códigos abaixo chegam ao Gateway com status `502`.
 
